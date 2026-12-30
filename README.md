@@ -1,25 +1,54 @@
+<div align="center">
+
 # DBFerry
 
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#)
+**Move PostgreSQL databases, tables and column defaults between servers, and watch every step live.**
+
+Self-hosted. Runs from your own machine. Web console, CLI and MCP server for AI agents.
+
+[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#requirements)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-ready-4169E1?logo=postgresql&logoColor=white)](#requirements)
 [![MCP](https://img.shields.io/badge/MCP-server-6E56CF)](#ai-agents-mcp)
-[![Dependencies](https://img.shields.io/badge/runtime-paramiko%20%7C%20mcp-blue)](#)
-[![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey)](#)
-[![Console](https://img.shields.io/badge/web%20console-127.0.0.1%3A8787-informational)](#)
+[![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey)](#requirements)
+[![Stars](https://img.shields.io/github/stars/AzizARSLN/DBFerry?style=social)](https://github.com/AzizARSLN/DBFerry/stargazers)
 
-**Self-hosted PostgreSQL migration and backup tool with a local web console and an MCP server.**
+[Quick start](#quick-start) · [Table transfer](#table-data-transfer) · [AI agents](#ai-agents-mcp) · [Security](#security-notes) · [Türkçe](#türkçe)
 
-DBFerry moves a PostgreSQL database from one place to another without hand-writing
-`pg_dump` / `pg_restore` chains. It takes care of the parts that usually go wrong:
-stopping the right services in the right order, keeping a safety backup, verifying the
-transfer with SHA-256, restoring into a clean database, and then reporting what actually
-happened.
+<img src="docs/table-transfer.jpg" alt="Table transfer screen: source and target connections, table list with per-table status, and a live log" width="900">
 
-Remote hosts are reached over SSH (Paramiko). The local machine is driven through Git
-Bash, so the same job definition works whether the target is a server in a datacenter or
-PostgreSQL installed on the laptop in front of you.
+</div>
 
-There is no server to deploy and no database of its own — everything runs from the
-machine you launch it on.
+## Why DBFerry
+
+Moving a PostgreSQL database usually means a chain of `pg_dump`, `scp` and `pg_restore`
+commands, and finding out afterwards what went wrong. DBFerry handles the risky parts:
+
+- **See the plan first.** Backup and restore jobs list their steps before anything runs.
+- **Copy only what you need.** Pick a schema, tick the tables, and stream the rows straight
+  from source to target with parallel `COPY`. No dump file in between.
+- **Keep what is already there.** Table transfer never updates or deletes existing target rows.
+- **Bring the defaults too.** Compare column defaults side by side, apply the missing ones, and
+  create the sequences they need.
+- **Know what happened.** Row counts, speed, warnings and errors appear live, per table.
+- **Hand it to an agent.** The MCP server is dry-run by default and asks for confirmation before
+  it replaces a database.
+
+There is no server to deploy and no extra database to maintain. Remote hosts are reached over
+SSH or a direct PostgreSQL connection.
+
+## Quick start
+
+```bash
+git clone https://github.com/AzizARSLN/DBFerry.git
+cd DBFerry
+python -m pip install -r requirements.txt
+python dbf.py web
+```
+
+The console opens at `http://127.0.0.1:8787`. Its interface is currently in Turkish;
+translations are welcome.
+
+If DBFerry saves you a migration headache, a star helps other people find it.
 
 ---
 
@@ -80,7 +109,8 @@ A read-only backup stops at the checksum step and writes the file to disk.
 ## Requirements
 
 - Python 3.10 or newer (the MCP server SDK requires it)
-- [`paramiko`](https://www.paramiko.org/) for SSH, and [`mcp`](https://pypi.org/project/mcp/) for the AI-agent server
+- [`paramiko`](https://www.paramiko.org/) for SSH, [`mcp`](https://pypi.org/project/mcp/) for the
+  AI-agent server and [`psycopg`](https://www.psycopg.org/) for table transfer
 - PostgreSQL client tools — `pg_dump`, `pg_restore`, `psql`, `sha256sum`
   - in Docker mode they are expected to exist inside the container
   - in direct mode they must be reachable on `PATH` (or pointed to with the profile's
@@ -120,6 +150,31 @@ run it. Everything is logged in the right-hand panel while it runs.
 ```bash
 python dbf.py web --port 9000 --no-browser
 ```
+
+### Table data transfer
+
+`http://127.0.0.1:8787/transfer` copies table **data** between two PostgreSQL databases over
+direct connections. Connect to the source and target, pick a schema on each side, select the
+tables and start. Progress, warnings and errors stream to the live log.
+
+- Existing target rows are never updated or deleted; rows whose key already exists are skipped.
+- Each table is one transaction, and all tables are read from the same source snapshot.
+- Tables must already exist in the target schema. Incompatible ones are listed with the reason.
+- Sequences are moved forward to the highest copied value.
+- Row counts and sizes for both sides are shown in separate source and target tabs.
+- Passwords stay in memory; only host, database and user are remembered in `data/transfer.json`.
+
+#### Column defaults
+
+<img src="docs/default-values.jpg" alt="Column defaults compared between source and target" width="900">
+
+Choose **Default Değerler** (default values) as the object type to list every column that has a
+default in the source, next to its current value in the target.
+
+- Apply the ones you select to the same table and column. Existing rows are not changed.
+- Sequences missing in the target are created. The last value you enter is used as is; when left
+  blank it is taken from the highest value in the column.
+- The target user must own the table, and needs `CREATE` on the schema to create sequences.
 
 ### Command line
 
@@ -280,12 +335,13 @@ DBFerry/
     ├── sshx.py            # SSH/SFTP layer and host key handling
     ├── localx.py          # local machine layer (drives Git Bash, mirrors the SSH API)
     ├── pg.py              # PostgreSQL operations: dump, restore, verify, docker exec
+    ├── datacopy.py        # table data transfer and column defaults over direct connections
     ├── jobs.py            # orchestration: plan, run, step tracking, reporting
     ├── mcp/
     │   └── server.py      # MCP server: 7 tools over stdio / SSE / streamable HTTP
     └── web/
         ├── app.py         # stdlib HTTP server + JSON/SSE API
-        └── static/        # console UI (index.html, app.js, style.css)
+        └── static/        # console UI (backup/restore and table transfer screens)
 ```
 
 ## HTTP API
@@ -306,6 +362,11 @@ The web console is a thin client over a small JSON API. It is useful for scripti
 | GET | `/api/jobs/<id>/events` | Server-Sent Events stream for a running job |
 | POST | `/api/jobs/<id>/cancel` | request cancellation |
 | GET | `/api/history` | recent runs |
+| POST | `/api/transfer/connect` | open a source or target connection and list its schemas |
+| POST | `/api/transfer/disconnect` | forget a connection and its password |
+| POST | `/api/transfer/objects` | list tables, defaults, views, sequences or functions |
+| POST | `/api/transfer/compare` | match source tables or defaults with the target |
+| POST | `/api/transfer/run` | start a table transfer or apply defaults |
 
 ## Security notes
 
@@ -313,6 +374,8 @@ The web console is a thin client over a small JSON API. It is useful for scripti
   the machine running DBFerry. Passwords are currently stored in **plain text** there, so
   treat that file as a secret. It is listed in `.gitignore` and is never sent to the
   browser: the API returns masked profiles with `has_password` flags instead.
+- Table transfer passwords are kept in memory only and are dropped when you disconnect or stop
+  DBFerry. Host, database and user name are remembered in `data/transfer.json`.
 - The web console has **no authentication** and binds to `127.0.0.1` by default. Do not
   expose it to a network you do not control.
 - In `replace` mode a restore drops the target database before recreating it. Leave
@@ -368,7 +431,7 @@ cd DBFerry
 python -m pip install -r requirements.txt
 ```
 
-Gereksinimler: Python 3.10+, `paramiko`, `mcp` ve PostgreSQL istemci araçları (`pg_dump`,
+Gereksinimler: Python 3.10+, `paramiko`, `mcp`, `psycopg` ve PostgreSQL istemci araçları (`pg_dump`,
 `pg_restore`, `psql`). Windows'ta yerel işlemler için Git for Windows (Git Bash) gerekir.
 
 ### Kullanım
@@ -381,6 +444,18 @@ python dbf.py profiles                 # kayıtlı sunucular
 python dbf.py history                  # iş geçmişi
 python dbf.py mcp                      # MCP sunucusu (stdio) — Claude, Cursor, Codex
 ```
+
+### Tablo aktarımı
+
+`http://127.0.0.1:8787/transfer` ekranı iki PostgreSQL veritabanı arasında yalnızca **veri** taşır:
+kaynağa ve hedefe bağlanın, şemaları seçin, tabloları işaretleyin ve başlatın.
+
+- Hedefteki satırlar silinmez ve değiştirilmez; anahtarı zaten var olan satırlar atlanır.
+- Her tablo tek işlemdir: ya tamamı aktarılır ya hiçbiri. İlerleme canlı logda görünür.
+- Tablolar hedefte önceden var olmalıdır; uyumsuz olanlar nedeniyle birlikte listelenir.
+- **Default Değerler** türü, kolonların default değerlerini karşılaştırıp hedefe uygular ve eksik
+  sequence'leri oluşturur.
+- Şifreler yalnızca bellekte tutulur, diske yazılmaz.
 
 ### Yapay zeka ajanları (MCP)
 
