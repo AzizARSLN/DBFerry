@@ -15,6 +15,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import APP_NAME, APP_TAGLINE, __version__
+from .. import datacopy
 from ..jobs import Job
 from ..localx import LocalError, LocalRemote
 from ..model import JOB_TYPES, RESTORE_MODES, VERIFY_QUERY_HELP, JobSpec, ServerProfile
@@ -34,6 +35,7 @@ class Registry(object):
     def __init__(self, store):
         self.store = store
         self.jobs = {}
+        self.sessions = datacopy.Sessions(store.root)
         self._lock = threading.Lock()
 
     def add(self, job):
@@ -130,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 return self._static("index.html")
+            if path == "/transfer":
+                return self._static("transfer.html")
             if path.startswith("/static/"):
                 return self._static(path[len("/static/"):])
             if path == "/api/meta":
@@ -145,6 +149,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/profiles":
                 return self._json({"ok": True,
                                    "profiles": [p.safe() for p in self.store.load_profiles()]})
+            if path == "/api/transfer/defaults":
+                return self._json({"ok": True, "last": self.reg.sessions.last(),
+                                   "kinds": datacopy.KINDS})
             if path == "/api/history":
                 return self._json({"ok": True, "items": self.store.load_history(30)})
             if path == "/api/fs":
@@ -199,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
                 job = self.reg.add(Job(JobSpec.from_dict(data.get("spec") or {}), self.store))
                 job.run_async()
                 return self._json({"ok": True, "job_id": job.id})
+            if path.startswith("/api/transfer/"):
+                return self._transfer(path[len("/api/transfer/"):], data)
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 jid = path[len("/api/jobs/"):-len("/cancel")]
                 job = self.reg.get(jid)
@@ -207,12 +216,48 @@ class Handler(BaseHTTPRequestHandler):
                 job.cancel()
                 return self._json({"ok": True})
             return self._err("Bilinmeyen yol: %s" % path, 404)
-        except (ConfigError, ValueError, SSHError, LocalError, PgError) as exc:
+        except (ConfigError, ValueError, SSHError, LocalError, PgError,
+                datacopy.TransferError) as exc:
             return self._err(exc)
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as exc:
             return self._err("Sunucu hatasi: %s" % exc, 500)
+
+    # -- tablo verisi aktarimi ---------------------------------------------
+
+    def _transfer(self, action, data):
+        sessions = self.reg.sessions
+        try:
+            if action == "connect":
+                return self._json({"ok": True, **sessions.open(data.get("role"), data)})
+            if action == "disconnect":
+                sessions.close(data.get("id"))
+                return self._json({"ok": True})
+            if action == "objects":
+                with sessions.get(data.get("id")).connect(autocommit=True) as conn:
+                    items = datacopy.list_objects(conn, data.get("schema") or "", data.get("kind") or "table")
+                return self._json({"ok": True, "items": items})
+            if action == "compare":
+                src_ep, dst_ep = sessions.get(data.get("source_id")), sessions.get(data.get("target_id"))
+                with src_ep.connect(autocommit=True) as src, dst_ep.connect(autocommit=True) as dst:
+                    compare = (datacopy.compare_defaults if data.get("kind") == "default"
+                               else datacopy.compare)
+                    items = compare(src, dst, data.get("source_schema") or "",
+                                    data.get("target_schema") or "")
+                return self._json({"ok": True, "items": items})
+            if action == "run":
+                if any(isinstance(j, datacopy.TransferJob) for j in self.reg.active()):
+                    return self._err("Devam eden bir tablo aktarımı var", 409)
+                spec = datacopy.TransferSpec(data, sessions)
+                kind = (datacopy.DefaultsJob if spec.type == datacopy.DEFAULTS_TYPE
+                        else datacopy.TransferJob)
+                job = self.reg.add(kind(spec, self.store))
+                job.run_async()
+                return self._json({"ok": True, "job_id": job.id})
+        except datacopy.psycopg.Error as exc:
+            return self._err(datacopy.pg_message(exc))
+        return self._err("Bilinmeyen yol: %s" % action, 404)
 
     # -- SSE --------------------------------------------------------------
 

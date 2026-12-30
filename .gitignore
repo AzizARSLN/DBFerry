@@ -1,5 +1,6 @@
 # Calisma zamani verisi: profiller (sifre icerir), is gecmisi ve yedekler
 data/
+.claude/
 *.dump
 *.backup
 *.sha256

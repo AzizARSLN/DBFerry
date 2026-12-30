@@ -2,3 +2,4 @@
 # Kurulum:  python -m pip install -r requirements.txt
 paramiko>=3.4
 mcp>=2.3,<3
+psycopg[binary]>=3.1

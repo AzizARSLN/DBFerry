@@ -40,7 +40,7 @@
       <div class="field span2 src-block" id="blockSourceFile">
         <label>Kaynak döküm dosyası <span class="req">zorunlu</span></label>
         <div class="row">
-          <input type="text" id="sourceDump" placeholder="C:\\...\\veritabani_yedegi.dump">
+          <input type="text" id="sourceDump">
           <button class="pill" id="btnBrowseFile">Gözat</button>
         </div>
         <div class="sub" id="dumpInfo">.sha256 yan dosyası varsa otomatik doğrulanır.</div>
@@ -68,19 +68,19 @@
           <span class="lh-sub">Bu bilgisayarda kurulu PostgreSQL — şifreyi girin, veritabanlarını listeleyin</span>
         </div>
         <div class="grid">
-          <div class="field"><label>Sunucu / IP</label><input type="text" id="localHost" value="127.0.0.1"></div>
+          <div class="field"><label>Sunucu / IP</label><input type="text" id="localHost" placeholder="boşsa 127.0.0.1"></div>
           <div class="field sm"><label>Port</label><input type="number" id="localPort" value="5432"></div>
-          <div class="field sm"><label>Kullanıcı</label><input type="text" id="localUser" value="postgres"></div>
-          <div class="field sm"><label>Şifre <span class="req">zorunlu</span></label><input type="password" id="localPassword" placeholder="PostgreSQL şifresi"></div>
+          <div class="field sm"><label>Kullanıcı</label><input type="text" id="localUser" placeholder="boşsa postgres"></div>
+          <div class="field sm"><label>Şifre <span class="req">zorunlu</span></label><input type="password" id="localPassword"></div>
           <div class="field sm"><label>Çalışma biçimi</label>
             <select id="localPgMode">
               <option value="local">Doğrudan (kurulu PostgreSQL)</option>
               <option value="docker">Docker konteyneri</option>
             </select>
           </div>
-          <div class="field"><label>Konteyner adı <span class="opt">docker ise</span></label><input type="text" id="localPgContainer" placeholder="postgres"></div>
+          <div class="field"><label>Konteyner adı <span class="opt">docker ise</span></label><input type="text" id="localPgContainer" placeholder="boşsa postgres"></div>
           <div class="field span2"><label>PostgreSQL bin klasörü <span class="opt">boşsa otomatik bulunur</span></label>
-            <input type="text" id="localPgBin" placeholder="C:\\Program Files\\PostgreSQL\\17\\bin">
+            <input type="text" id="localPgBin">
           </div>
           <div class="field span2">
             <label id="localDbLabel">Yereldeki veritabanları</label>
@@ -115,17 +115,17 @@
 
       <div class="field span2 newdb-block" id="blockNewDb">
         <label>Yeni veritabanı adı</label>
-        <input type="text" id="newDbName" placeholder="appdb_kopya">
+        <input type="text" id="newDbName">
       </div>
 
       <!-- Doğrulama -->
       <div class="field span2 tgt-block">
         <label>Beklenen migration sürümü <span class="opt">isteğe bağlı</span></label>
-        <input type="text" id="expectMigration" placeholder="V068">
+        <input type="text" id="expectMigration">
       </div>
       <div class="field span2 tgt-block">
         <label>Özel doğrulama sorguları <span class="opt">SQL | beklenen</span></label>
-        <textarea id="verifyQueries" rows="3" placeholder="select count(*) from public.orders | 1000"></textarea>
+        <textarea id="verifyQueries" rows="3"></textarea>
       </div>
     </div>
 
@@ -192,7 +192,7 @@
       <button class="mini" data-close>✕</button>
     </div>
     <div class="modal-body grid">
-      <div class="field"><label>Ad</label><input type="text" id="p_name" placeholder="Üretim PostgreSQL"></div>
+      <div class="field"><label>Ad</label><input type="text" id="p_name"></div>
       <div class="field"><label>Konum</label>
         <select id="p_location">
           <option value="remote">Uzak sunucu (SSH)</option>
@@ -201,13 +201,13 @@
       </div>
 
       <div class="grid span2" id="sshFields">
-        <div class="field"><label>Sunucu / IP</label><input type="text" id="p_host" placeholder="192.0.2.10"></div>
+        <div class="field"><label>Sunucu / IP</label><input type="text" id="p_host"></div>
         <div class="field sm"><label>SSH portu</label><input type="number" id="p_port" value="22"></div>
-        <div class="field sm"><label>Kullanıcı</label><input type="text" id="p_user" value="root"></div>
+        <div class="field sm"><label>Kullanıcı</label><input type="text" id="p_user" placeholder="boşsa root"></div>
         <div class="field"><label>Şifre</label><input type="password" id="p_password" placeholder="(değiştirmek istemiyorsanız boş bırakın)"></div>
         <div class="field span2"><label>Host key <span class="opt">SHA256:…</span></label>
           <div class="row">
-            <input type="text" id="p_hostkey" placeholder="SHA256:...">
+            <input type="text" id="p_hostkey">
             <button class="pill" id="btnGetKey">Anahtarı Getir</button>
           </div>
         </div>
@@ -221,22 +221,22 @@
           <option value="local">Doğrudan (host)</option>
         </select>
       </div>
-      <div class="field"><label>Konteyner adı</label><input type="text" id="p_pg_container" placeholder="app-postgres"></div>
+      <div class="field"><label>Konteyner adı</label><input type="text" id="p_pg_container"></div>
       <div class="field span2 hidden" id="pgBinField">
         <label>PostgreSQL bin klasörü <span class="opt">yerel; boşsa otomatik bulunur</span></label>
-        <input type="text" id="p_pg_bin" placeholder="C:\\Program Files\\PostgreSQL\\17\\bin">
+        <input type="text" id="p_pg_bin">
       </div>
-      <div class="field sm"><label>DB adı</label><input type="text" id="p_db_name" placeholder="appdb"></div>
-      <div class="field sm"><label>DB kullanıcısı</label><input type="text" id="p_db_user" placeholder="postgres"></div>
+      <div class="field sm"><label>DB adı</label><input type="text" id="p_db_name"></div>
+      <div class="field sm"><label>DB kullanıcısı</label><input type="text" id="p_db_user"></div>
       <div class="field sm"><label>DB şifresi</label><input type="password" id="p_db_password" placeholder="(opsiyonel)"></div>
-      <div class="field sm"><label>Şema</label><input type="text" id="p_db_schema" placeholder="public"></div>
-      <div class="field sm"><label>DB sunucu</label><input type="text" id="p_db_host" placeholder="127.0.0.1"></div>
+      <div class="field sm"><label>Şema</label><input type="text" id="p_db_schema" placeholder="boşsa public"></div>
+      <div class="field sm"><label>DB sunucu</label><input type="text" id="p_db_host" placeholder="boşsa 127.0.0.1"></div>
       <div class="field sm"><label>DB portu</label><input type="number" id="p_db_port" value="5432"></div>
 
       <div class="field span2"><label>Durdurulacak servisler <span class="opt">virgülle</span></label>
-        <input type="text" id="p_stop_containers" placeholder="app-worker, app-api, app-watchtower"></div>
+        <input type="text" id="p_stop_containers"></div>
       <div class="field span2"><label>Başlatılacak servisler <span class="opt">virgülle</span></label>
-        <input type="text" id="p_start_containers" placeholder="app-api"></div>
+        <input type="text" id="p_start_containers"></div>
     </div>
     <div class="modal-foot">
       <button class="pill danger ghost" id="btnDeleteProfile">Sil</button>

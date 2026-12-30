@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DBFerry · Tablo Aktarımı</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/transfer.css">
+</head>
+<body>
+<div class="aurora"></div>
+
+<header class="topbar glass">
+  <div class="brand">
+    <div class="mark">DB</div>
+    <div class="brand-text"><h1>DBFerry</h1><span>Tablo verisi aktarımı</span></div>
+  </div>
+  <nav class="tabs">
+    <a class="tab" href="/">Yedek ve geri yükleme</a>
+    <a class="tab active" href="/transfer" aria-current="page">Tablo Aktarımı</a>
+  </nav>
+</header>
+
+<main class="tx">
+  <section class="tx-left">
+    <div class="ends">
+      <form class="glass end" id="source">
+        <div class="end-head"><h2>Kaynak</h2><span class="state">Bağlı değil</span></div>
+        <div class="end-grid">
+          <label class="w3">Sunucu<input type="text" name="host" required autocomplete="off"></label>
+          <label>Port<input type="number" name="port" value="5432" required></label>
+          <label class="w4">Veritabanı<input type="text" name="dbname" required autocomplete="off"></label>
+          <label class="w2">Kullanıcı<input type="text" name="user" required autocomplete="off" spellcheck="false"></label>
+          <label class="w2">Şifre<input type="password" name="password" autocomplete="off"></label>
+        </div>
+        <button class="pill" type="submit">Bağlan</button>
+        <label class="schema">Kaynak şema<select name="schema" disabled><option value="">Önce bağlanın</option></select></label>
+      </form>
+      <div class="arrow" aria-hidden="true">→</div>
+      <form class="glass end" id="target">
+        <div class="end-head"><h2>Hedef</h2><span class="state">Bağlı değil</span></div>
+        <div class="end-grid">
+          <label class="w3">Sunucu<input type="text" name="host" required autocomplete="off"></label>
+          <label>Port<input type="number" name="port" value="5432" required></label>
+          <label class="w4">Veritabanı<input type="text" name="dbname" required autocomplete="off"></label>
+          <label class="w2">Kullanıcı<input type="text" name="user" required autocomplete="off" spellcheck="false"></label>
+          <label class="w2">Şifre<input type="password" name="password" autocomplete="off"></label>
+        </div>
+        <button class="pill" type="submit">Bağlan</button>
+        <label class="schema">Hedef şema<select name="schema" disabled><option value="">Önce bağlanın</option></select></label>
+      </form>
+    </div>
+
+    <div class="glass objects">
+      <div class="sides" role="tablist" aria-label="Listelenen taraf">
+        <button type="button" role="tab" id="tabSource" aria-controls="panel" aria-selected="true">Kaynak <span></span></button>
+        <button type="button" role="tab" id="tabTarget" aria-controls="panel" aria-selected="false" tabindex="-1">Hedef <span></span></button>
+      </div>
+      <div class="tools">
+        <label>Tür <select id="kind"></select></label>
+        <input type="text" id="search" placeholder="Tablo ara" aria-label="Tablo ara">
+        <button class="pill" id="refresh" type="button">Yenile</button>
+      </div>
+      <div class="tbl-wrap" id="panel" role="tabpanel" aria-labelledby="tabSource">
+        <table>
+          <thead><tr>
+            <th class="c"><input type="checkbox" id="all" aria-label="Tümünü seç" disabled></th>
+            <th id="h1">Ad</th><th class="r" id="h2">Satır (yaklaşık)</th><th class="r" id="h3">Boyut</th><th>Durum</th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="loading" id="loading" role="status" hidden>
+          <i class="spin" aria-hidden="true"></i>
+          <strong id="loadText"></strong>
+          <span id="loadTime" aria-hidden="true"></span>
+        </div>
+        <div class="empty" id="empty">Kaynağa bağlanıp bir şema seçin.</div>
+      </div>
+      <div class="foot">
+        <div><strong id="count">0 tablo seçili</strong><span class="sub" id="promise">Hedefteki satırlar silinmez ve değiştirilmez.</span></div>
+        <label class="par off" id="seqBox" title="Yalnızca hedefte olmayan sequence'ler için kullanılır">Yeni sequence last value
+          <input type="text" id="seqLast" inputmode="numeric" autocomplete="off" placeholder="boşsa otomatik"></label>
+        <label class="par" id="par">Paralel <select id="workers"><option>1</option><option>2</option><option selected>4</option><option>8</option></select></label>
+        <button class="pill primary" id="start" type="button" disabled>Transfer et</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel glass console-panel">
+    <div class="console-head">
+      <span class="status-dot" id="dot"></span>
+      <span class="console-title" id="status" role="status">Canlı log · hazır</span>
+      <div class="console-tools">
+        <select id="filter" aria-label="Log filtresi"><option value="">Tüm loglar</option><option value="bad">Uyarı ve hatalar</option></select>
+        <button class="pill" id="download" type="button">Logu indir</button>
+        <button class="pill danger" id="cancel" type="button" disabled>Durdur</button>
+      </div>
+    </div>
+    <div class="progress"><div class="bar" id="bar"></div></div>
+    <div class="stats">
+      <div><b id="sDone">0</b><span id="lDone">tamamlanan tablo</span></div>
+      <div><b id="sRows">0</b><span id="lRows">eklenen satır</span></div>
+      <div><b id="sSkip">0</b><span id="lSkip">zaten vardı</span></div>
+      <div><b id="sFail">0</b><span id="lFail">hatalı tablo</span></div>
+    </div>
+    <div class="console" id="console" tabindex="0" aria-label="Canlı log"></div>
+  </section>
+</main>
+
+<div class="modal-wrap" id="confirm" role="dialog" aria-modal="true" aria-labelledby="cTitle">
+  <div class="modal-backdrop" data-close></div>
+  <div class="modal glass small">
+    <div class="modal-head"><h2 id="cTitle"></h2></div>
+    <div class="modal-body" id="cBody"></div>
+    <div class="modal-foot"><div class="spacer"></div>
+      <button class="pill" type="button" data-close>Vazgeç</button>
+      <button class="pill primary" type="button" id="go">Transfer et</button></div>
+  </div>
+</div>
+<div class="toast-wrap" id="toasts" role="alert"></div>
+<script src="/static/transfer.js"></script>
+</body>
+</html>

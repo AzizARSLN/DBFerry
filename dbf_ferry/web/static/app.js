@@ -243,7 +243,7 @@ function openProfileModal(p) {
   const set = (id, v) => { $(id).value = v === undefined || v === null ? '' : v; };
   set('p_name', p && p.name); set('p_location', p ? p.location : 'remote');
   set('p_host', p && p.host); set('p_port', p ? p.port : 22);
-  set('p_user', p ? p.user : 'root'); set('p_password', '');
+  set('p_user', p ? p.user : ''); set('p_password', '');
   set('p_hostkey', p && p.hostkey);
   set('p_pg_mode', p ? p.pg_mode : 'docker');
   set('p_pg_container', p ? p.pg_container : '');
@@ -251,8 +251,8 @@ function openProfileModal(p) {
   set('p_db_name', p ? p.db_name : '');
   set('p_db_user', p ? p.db_user : '');
   set('p_db_password', '');
-  set('p_db_schema', p ? p.db_schema : 'public');
-  set('p_db_host', p ? p.db_host : '127.0.0.1');
+  set('p_db_schema', p ? p.db_schema : '');
+  set('p_db_host', p ? p.db_host : '');
   set('p_db_port', p ? p.db_port : 5432);
   set('p_stop_containers', p && p.stop_containers);
   set('p_start_containers', p && p.start_containers);
@@ -569,6 +569,10 @@ function renderTabs() {
     b.onclick = () => { state.jobType = key; renderTabs(); renderBlocks(); renderProfileSelects(); };
     tabs.appendChild(b);
   });
+  const link = el('a', 'tab', 'Tablo Aktarımı');
+  link.href = '/transfer';
+  link.style.textDecoration = 'none';
+  tabs.appendChild(link);
 }
 
 function renderBlocks() {
