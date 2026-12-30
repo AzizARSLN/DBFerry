@@ -137,6 +137,32 @@ def cmd_history(args):
     return 0
 
 
+def start_exe():
+    """Exe: sifreyi sorar; cift tiklamada konsolu acar, hata olursa pencereyi kapatmaz."""
+    from dbf_ferry import lock
+    double_click = len(sys.argv) == 1
+    if sys.argv[1:2] == ["mcp"] and lock.load():
+        sys.stderr.write("Sifreli exe MCP sunucusu olarak calismaz; kaynak koddan calistirin.\n")
+        return 2
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(errors="replace")    # sunucunun kod sayfasi Turkce olmayabilir
+    if double_click:
+        print("\n  %s v%s" % (APP_NAME, __version__))
+        sys.argv.append("web")
+    if not lock.unlock():
+        time.sleep(2)
+        return 1
+    try:
+        return main()
+    except Exception as exc:
+        if not double_click:
+            raise
+        print("\n  HATA: %s" % exc)
+        input("  Kapatmak icin Enter'a basin...")
+        return 1
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="dbf",
@@ -185,4 +211,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(start_exe() if getattr(sys, "frozen", False) else main())

@@ -155,6 +155,28 @@ pipx install .          # or:  uv tool install .
 dbf web
 ```
 
+### Windows executable
+
+To run DBFerry on a machine without Python, such as a Windows Server, build a single file:
+
+```bat
+build-exe.bat
+```
+
+It rebuilds `dist\DBFerry.exe` from the current code and opens it. The first build sets up its own
+`.venv-exe` environment and needs Python 3.10+ and internet access; the finished exe needs neither.
+
+- **Launch password.** The first build asks for the fixed part of a password. At launch the exe
+  expects that part, a `+` and today's date as `DDMMYYYY`, for example `secret+31012026`. Only a
+  salted hash is stored, in `exe-lock.json`, which is not committed. Change it with
+  `build-exe.bat /password`.
+- The password guards starting the program, not the web console that is then open on
+  `127.0.0.1`. Other users logged on to the same server can reach that address while it runs.
+- Profiles, history and backups are kept in a `data` folder next to the exe.
+- `build-exe.bat /noopen` builds without opening. The exe also accepts the commands below, except
+  `mcp`.
+- The exe is not signed, so Windows may warn the first time it is opened.
+
 ## Usage
 
 ### Web console
@@ -197,7 +219,8 @@ live log.
   reported and the table keeps its data.
 - Tables that cannot be copied are listed with the reason.
 - Sequences are moved forward to the highest copied value.
-- Row counts and sizes for both sides are shown in separate source and target tabs.
+- Approximate row counts and sizes for both sides are shown in separate source and target tabs.
+  They come from the PostgreSQL catalog, so schemas with thousands of tables list quickly.
 - Passwords stay in memory; only host, database and user are remembered in `data/transfer.json`.
 
 #### Views, sequences and functions
@@ -375,6 +398,7 @@ DBFerry/
 ├── dbf.py                 # CLI entry point (web, mcp, run, inspect, profiles, history)
 ├── pyproject.toml         # packaging metadata and console entry points
 ├── requirements.txt
+├── build-exe.bat          # builds and opens dist\DBFerry.exe on Windows
 ├── Dockerfile             # container image for the web console and MCP server
 └── dbf_ferry/
     ├── model.py           # ServerProfile, JobSpec, job/restore mode definitions
@@ -385,6 +409,7 @@ DBFerry/
     ├── pg.py              # PostgreSQL operations: dump, restore, verify, docker exec
     ├── datacopy.py        # table data transfer and column defaults over direct connections
     ├── structure.py       # creates missing tables, views, sequences and functions
+    ├── lock.py            # launch password of the Windows executable
     ├── jobs.py            # orchestration: plan, run, step tracking, reporting
     ├── mcp/
     │   └── server.py      # MCP server: 7 tools over stdio / SSE / streamable HTTP
@@ -482,6 +507,16 @@ python -m pip install -r requirements.txt
 
 Gereksinimler: Python 3.10+, `paramiko`, `mcp`, `psycopg` ve PostgreSQL istemci araçları (`pg_dump`,
 `pg_restore`, `psql`). Windows'ta yerel işlemler için Git for Windows (Git Bash) gerekir.
+
+### Windows exe
+
+`build-exe.bat`, güncel koddan `dist\DBFerry.exe` dosyasını derler ve açar. Exe, Python kurulu
+olmayan bir Windows Server'da da çalışır; `data` klasörü exe'nin yanında durur.
+
+- Açılış şifresi: ilk derlemede belirlediğiniz sabit kısım + `+` + günün tarihi (`GGAAYYYY`).
+  Değiştirmek için `build-exe.bat /password`.
+- Şifre programın açılışını korur; açıkken aynı sunucuda oturumu olan diğer kullanıcılar
+  `127.0.0.1` adresindeki konsola erişebilir.
 
 ### Kullanım
 

@@ -203,7 +203,7 @@ function render() {
   const what = def ? 'default' : state.kind === 'sequence' ? 'last value' : 'durumu';
   $('h1').textContent = def ? 'Tablo.Kolon' : 'Ad';
   $('h2').textContent = def || obj ? `${mine ? 'Kaynak' : 'Hedef'} ${what}` : 'Satır (yaklaşık)';
-  $('h3').textContent = def || obj ? `${mine ? 'Hedef' : 'Kaynak'} ${what}` : 'Boyut';
+  $('h3').textContent = def || obj ? `${mine ? 'Hedef' : 'Kaynak'} ${what}` : 'Boyut (yaklaşık)';
   ['h2', 'h3'].forEach((h) => { $(h).className = def || obj ? '' : 'r'; });
   $('par').classList.toggle('off', def || obj);
   $('seqBox').classList.toggle('off', !def);

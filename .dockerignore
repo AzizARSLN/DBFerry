@@ -23,3 +23,7 @@ venv/
 # Editor
 .vscode/
 .idea/
+
+# Exe derlemesi
+exe-lock.json
+.venv-exe/

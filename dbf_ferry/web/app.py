@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import socket
+import sys
 import threading
 import urllib.parse
 import webbrowser
@@ -26,7 +27,9 @@ from ..store import ConfigError, Store
 PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # dbf_ferry/
 PROJECT_DIR = os.path.dirname(PACKAGE_DIR)                                   # DBFerry/
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-DEFAULT_DATA_DIR = os.path.join(PROJECT_DIR, "data")
+# Tek dosyalik exe gecici klasore acilir; kalici veri exe'nin yaninda durur.
+DEFAULT_DATA_DIR = os.environ.get("DBFERRY_DATA_DIR") or os.path.join(
+    os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else PROJECT_DIR, "data")
 
 
 class Registry(object):
@@ -240,10 +243,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "items": items})
             if action == "compare":
                 src_ep, dst_ep = sessions.get(data.get("source_id")), sessions.get(data.get("target_id"))
-                with src_ep.connect(autocommit=True) as src, dst_ep.connect(autocommit=True) as dst:
+                src, dst = datacopy.open_pair(src_ep, dst_ep)
+                with src, dst:
                     items = datacopy.compare_kind(data.get("kind") or "table", src, dst,
                                                   data.get("source_schema") or "",
-                                                  data.get("target_schema") or "")
+                                                  data.get("target_schema") or "", dst_ep)
                 return self._json({"ok": True, "items": items})
             if action == "run":
                 if any(isinstance(j, datacopy.TransferJob) for j in self.reg.active()):

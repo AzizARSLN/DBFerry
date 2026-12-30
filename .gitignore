@@ -1,6 +1,8 @@
 # Calisma zamani verisi: profiller (sifre icerir), is gecmisi ve yedekler
 data/
 .claude/
+# Exe acilis sifresinin ozeti
+exe-lock.json
 *.dump
 *.backup
 *.sha256
@@ -13,6 +15,7 @@ build/
 dist/
 *.egg-info/
 .venv/
+.venv-exe/
 venv/
 env/
 .pytest_cache/

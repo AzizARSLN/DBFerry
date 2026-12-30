@@ -41,6 +41,13 @@ def _mentions(text, source_schema, target_schema):
         r'(?<![\w"])"?%s"?\s*\.|search_path\s+TO\s[^\n]*\b%s\b' % (name, name), text) is not None
 
 
+def missing_sequences(conn, defaults):
+    """Default'larin kullandigi sequence'lerden baglantinin search_path'inde olmayanlar."""
+    refs = sorted({s["ref"] for d in defaults for s in d["sequences"]})
+    return {r[0] for r in conn.execute(
+        "SELECT ref FROM unnest(%s::text[]) ref WHERE to_regclass(ref) IS NULL", (refs,))}
+
+
 def sequence_options(seq):
     return sql.SQL("INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} CACHE {} {}").format(
         sql.Literal(seq["increment"]), sql.Literal(seq["min"]), sql.Literal(seq["max"]),
@@ -150,10 +157,11 @@ def plan_tables(src, dst, src_schema, dst_schema, names, defaults):
             part.append(sql.SQL("NOT NULL"))
         p["ddl"]["parts"].append(sql.SQL(" ").join(part))
 
+    absent = missing_sequences(dst, defaults)
     for item in defaults:                           # default'larin kullandigi sequence'ler
         p = plans.get(item["table"])
         for seq in item["sequences"] if p else ():
-            if dst.execute("SELECT to_regclass(%s) IS NOT NULL", (seq["ref"],)).fetchone()[0]:
+            if seq["ref"] not in absent:
                 continue
             if not seq["local"]:
                 p["error"] = p["error"] or "Hedefte sequence yok (başka şemada): %s" % seq["ref"]

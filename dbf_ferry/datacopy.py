@@ -87,17 +87,32 @@ class Endpoint(object):
             conn = psycopg.connect(
                 host=self.host, port=self.port, dbname=self.dbname, user=self.user,
                 password=self.password, connect_timeout=8, client_encoding="UTF8",
-                application_name="DBFerry", autocommit=True)
+                application_name="DBFerry", autocommit=True, prepare_threshold=None)
         except psycopg.Error as exc:
             raise TransferError("%s baglantisi kurulamadi: %s" % (self.label(), pg_message(exc)))
         # row_security=off: satir gizleyen bir politika varsa eksik okumak yerine hata verir.
-        for name, value in (("DateStyle", "ISO, YMD"), ("IntervalStyle", "postgres"),
-                            ("extra_float_digits", "3"), ("row_security", "off"),
-                            ("statement_timeout", "0"), ("lock_timeout", "30s"),
-                            ("idle_in_transaction_session_timeout", "0")):
-            conn.execute("SELECT set_config(%s, %s, false)", (name, value))
-        conn.autocommit = autocommit
+        settings = {"DateStyle": "ISO, YMD", "IntervalStyle": "postgres", "extra_float_digits": "3",
+                    "row_security": "off", "statement_timeout": "0", "lock_timeout": "30s",
+                    "idle_in_transaction_session_timeout": "0"}
+        try:                                # tek gidis donus
+            conn.execute("SELECT set_config(k, v, false) FROM unnest(%s::text[], %s::text[]) x(k, v)",
+                         (list(settings), list(settings.values())))
+            conn.autocommit = autocommit
+        except BaseException:
+            conn.close()
+            raise
         return conn
+
+
+def open_pair(source, target):
+    """Iki tarafa ayni anda baglanir; biri basarisizsa digerini de kapatir."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(e.connect, True) for e in (source, target)]
+    if any(f.exception() for f in futures):
+        for f in futures:
+            if not f.exception():
+                f.result().close()
+    return [f.result() for f in futures]
 
 
 class Sessions(object):
@@ -145,6 +160,9 @@ class Sessions(object):
             return {}
 
 
+NO_KEY = "Hedef dolu ve benzersiz anahtar yok; satırlar mükerrer olurdu"
+
+
 # ------------------------------------------------------------------ katalog
 
 
@@ -159,39 +177,63 @@ def list_schemas(conn):
     return [{"name": r[0], "usable": r[1], "tables": r[2]} for r in rows]
 
 
-def list_objects(conn, schema, kind):
+def list_objects(conn, schema, kind, names=None):
+    """names verilirse yalnizca o tablolar okunur."""
     if kind == "default":
         return list_defaults(conn, schema)
     if kind in _OBJECT_KINDS:
         return structure.list_named(conn, schema, kind)
     if kind != "table":
         raise TransferError("Bilinmeyen tur: %s" % kind)
+    # Boyut katalogdaki sayfa sayisindan gelir: pg_total_relation_size her tablonun dosyalarini
+    # diskte tek tek olcer ve cok tablolu semada listeyi saniyelerce bekletir. Katalogda sayisi
+    # olmayan (hic ANALYZE edilmemis ya da bos) tabloda yalnizca ana dosya olculur.
     rows = conn.execute("""
-        SELECT c.oid, c.relname, c.relkind::text,
+        WITH tab AS MATERIALIZED (
+            SELECT c.oid, c.relname, c.relkind, c.reltuples, c.relnamespace
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %(schema)s AND c.relkind IN ('r','p') AND NOT c.relispartition
+              AND (%(names)s::text[] IS NULL OR c.relname = ANY(%(names)s::text[]))
+        ), leaf AS MATERIALIZED (
+            SELECT oid AS root, oid FROM tab WHERE relkind = 'r'
+            UNION ALL
+            SELECT tab.oid, p.relid FROM tab CROSS JOIN LATERAL pg_partition_tree(tab.oid) p
+            WHERE tab.relkind = 'p' AND p.isleaf AND p.relid <> tab.oid
+        ), idx AS (
+            SELECT i.indrelid, sum(greatest(x.relpages, 0)) AS pages
+            FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid GROUP BY i.indrelid
+        ), stat AS (
+            SELECT leaf.root, sum(greatest(c.reltuples, 0)) AS tuples,
+                   sum(pg_stat_get_live_tuples(c.oid)) AS live,
+                   sum(CASE WHEN c.relpages > 0 THEN c.relpages::bigint * bs.size
+                            ELSE coalesce(pg_relation_size(c.oid), 0) END) AS main,
+                   sum((coalesce(i.pages, 0) + coalesce(greatest(o.relpages, 0), 0)
+                        + coalesce(oi.pages, 0)) * bs.size) AS extra
+            FROM leaf JOIN pg_class c ON c.oid = leaf.oid
+            CROSS JOIN (SELECT current_setting('block_size')::bigint AS size) bs
+            LEFT JOIN idx i ON i.indrelid = c.oid
+            LEFT JOIN pg_class o ON o.oid = c.reltoastrelid AND c.reltoastrelid <> 0
+            LEFT JOIN idx oi ON oi.indrelid = o.oid
+            GROUP BY leaf.root
+        )
+        SELECT tab.oid, tab.relname, tab.relkind::text,
                -- reltuples yalnizca ANALYZE ile yenilenir; canli sayac yeni aktarimi da gosterir
-               greatest(c.reltuples::bigint,
-                        CASE WHEN c.relkind = 'p'
-                             THEN (SELECT sum(pg_stat_get_live_tuples(t.relid)) FROM pg_partition_tree(c.oid) t)
-                             ELSE pg_stat_get_live_tuples(c.oid) END)::bigint,
-               CASE WHEN c.relkind = 'p'
-                    THEN (SELECT coalesce(sum(pg_total_relation_size(t.relid)), 0)
-                          FROM pg_partition_tree(c.oid) t)
-                    ELSE pg_total_relation_size(c.oid) END::bigint,
-               has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'),
-               has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'INSERT'),
-               CASE WHEN c.relkind = 'p'
-                    THEN (SELECT coalesce(sum(pg_relation_size(t.relid)), 0) FROM pg_partition_tree(c.oid) t)
-                    ELSE pg_relation_size(c.oid) END::bigint
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = %s AND c.relkind IN ('r','p') AND NOT c.relispartition
-        ORDER BY c.relname""", (schema,)).fetchall()
+               greatest(tab.reltuples::bigint, s.tuples::bigint, s.live::bigint, 0),
+               coalesce(s.main + s.extra, 0)::bigint,
+               has_schema_privilege(tab.relnamespace, 'USAGE') AND has_table_privilege(tab.oid, 'SELECT'),
+               has_schema_privilege(tab.relnamespace, 'USAGE') AND has_table_privilege(tab.oid, 'INSERT'),
+               coalesce(s.main, 0)::bigint
+        FROM tab LEFT JOIN stat s ON s.root = tab.oid
+        ORDER BY tab.relname""", {"schema": schema, "names": names}).fetchall()
     return [{"oid": r[0], "name": r[1], "relkind": r[2],
              # Istatistik 0 diyor ama dosya dolu: sayi bilinmiyor (-1), "bos" gosterme
              "rows": -1 if not r[3] and r[7] else r[3], "bytes": r[4],
-             "can_select": r[5], "can_insert": r[6]} for r in rows]
+             "can_select": r[5], "can_insert": r[6],
+             # Olculen dosyasi 0 bayt: kesin bos (bolumler baska sunucuda olabilir, onlar haric)
+             "empty": r[2] == "r" and not r[7]} for r in rows]
 
 
-def _columns(conn, schema):
+def _columns(conn, schema, names=None):
     out = {}
     for r in conn.execute("""
         SELECT a.attrelid, a.attname, a.atttypid, format_type(a.atttypid, a.atttypmod),
@@ -201,8 +243,9 @@ def _columns(conn, schema):
         JOIN pg_class c ON c.oid = a.attrelid
         JOIN pg_type t ON t.oid = a.atttypid
         WHERE c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = %s)
+          AND (%s::text[] IS NULL OR c.relname = ANY(%s::text[]))
           AND c.relkind IN ('r','p') AND a.attnum > 0 AND NOT a.attisdropped
-        ORDER BY a.attrelid, a.attnum""", (schema,)):
+        ORDER BY a.attrelid, a.attnum""", (schema, names, names)):
         out.setdefault(r[0], {})[r[1]] = {
             "typid": r[2], "type": r[3], "notnull": r[4], "default": r[5],
             "generated": r[6], "builtin": r[7]}
@@ -245,16 +288,49 @@ def _trigger_tables(conn, schema):
           AND c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = %s)""", (schema,))}
 
 
-def compare(src, dst, src_schema, dst_schema):
-    """Kaynak tablolari hedefle eslestirir; her tablo icin durum ve aktarim bilgisi."""
-    src_tables = list_objects(src, src_schema, "table")
-    dst_tables = {t["name"]: t for t in list_objects(dst, dst_schema, "table")}
-    src_cols, dst_cols = _columns(src, src_schema), _columns(dst, dst_schema)
-    keys, fks = _keys(dst, dst_schema), _foreign_keys(dst, dst_schema)
-    triggers = _trigger_tables(dst, dst_schema)
+def _filled_tables(conn, schema, names, endpoint=None):
+    """En az bir satiri olan tablolar. Istatistige guvenmez, her tabloya gercekten bakar.
+
+    Tablo basina bir gidis donus yerine toplu sorulur; gruplar ayni anda tutulan kilit
+    sayisini sinirlar. endpoint verilirse cok tabloda is dort baglantiya bolunur.
+    """
+    if endpoint and len(names) > 300:
+        def share(part):
+            with endpoint.connect(True) as extra:
+                return _filled_tables(extra, schema, part)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return set().union(*pool.map(share, [names[k::4] for k in range(4)]))
+    filled = set()
+    for n in range(0, len(names), 100):
+        part = names[n:n + 100]
+        filled.update(part[r[0]] for r in conn.execute(sql.SQL(" UNION ALL ").join(
+            sql.SQL("SELECT {} WHERE EXISTS (SELECT 1 FROM {})").format(
+                sql.Literal(i), sql.Identifier(schema, name)) for i, name in enumerate(part))))
+    return filled
+
+
+def compare(src, dst, src_schema, dst_schema, names=None, endpoint=None):
+    """Kaynak tablolari hedefle eslestirir; her tablo icin durum ve aktarim bilgisi.
+
+    names verilirse yalnizca o tablolar okunur ve hedefin dolu olup olmadigina
+    bakilmaz: aktarim buna her tabloda, kopyalama aninda kendisi bakar.
+    """
+    def read_source():
+        return list_objects(src, src_schema, "table", names), _columns(src, src_schema, names)
+
+    def read_target():
+        return ({t["name"]: t for t in list_objects(dst, dst_schema, "table", names)},
+                _columns(dst, dst_schema, names), _keys(dst, dst_schema),
+                _foreign_keys(dst, dst_schema), _trigger_tables(dst, dst_schema))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.submit(read_source), pool.submit(read_target)
+        src_tables, src_cols = left.result()
+        dst_tables, dst_cols, keys, fks, triggers = right.result()
+    matched = []
     missing = [s["name"] for s in src_tables if s["name"] not in dst_tables and s["can_select"]]
     plans = structure.plan_tables(src, dst, src_schema, dst_schema, missing,
-                                  list_defaults(src, src_schema) if missing else [])
+                                  list_defaults(src, src_schema, missing) if missing else [])
 
     result = []
     for s in src_tables:
@@ -305,23 +381,29 @@ def compare(src, dst, src_schema, dst_schema):
         if t["oid"] in triggers:
             item["notes"].append("Hedefte tetikleyici (trigger) var, aktarımda çalışır")
 
-        has_rows = dst.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(
-            sql.Identifier(dst_schema, s["name"]))).fetchone()[0]
-        has_key = any(set(k) <= set(cols) for k in keys.get(t["oid"], []))
-        item["target_has_rows"] = has_rows
         item["parents"] = fks.get(t["oid"], {})
         item["target_oid"] = t["oid"]
         item["columns"] = cols
         item["binary"] = all(sc[c]["builtin"] and tc[c]["builtin"]
                              and sc[c]["typid"] == tc[c]["typid"] for c in cols)
-        if has_rows and not has_key:
-            block("Hedef dolu ve benzersiz anahtar yok; satırlar mükerrer olurdu")
-        elif has_rows:
+        matched.append((item, any(set(k) <= set(cols) for k in keys.get(t["oid"], []))))
+
+    if names is not None:
+        for item, has_key in matched:
+            item["has_key"] = has_key
+        return result
+    filled = _filled_tables(dst, dst_schema, [
+        i["name"] for i, _ in matched if not dst_tables[i["name"]]["empty"]], endpoint)
+    for item, has_key in matched:
+        item["target_has_rows"] = item["name"] in filled
+        if item["target_has_rows"] and has_key:
             item["status"] = "merge"
+        elif item["target_has_rows"]:
+            item.update(status="blocked", reason=NO_KEY)
     return result
 
 
-def list_defaults(conn, schema):
+def list_defaults(conn, schema, names=None):
     """Default degeri dolu kolonlar (identity ve generated kolonlar default sayilmaz).
 
     search_path semaya ayarlanir: o semadaki sequence/tip/fonksiyon adlari onsuz yazilir,
@@ -350,8 +432,9 @@ def list_defaults(conn, schema):
         JOIN pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
         WHERE n.nspname = %s AND c.relkind IN ('r','p') AND NOT c.relispartition
+          AND (%s::text[] IS NULL OR c.relname = ANY(%s::text[]))
           AND a.attgenerated = '' AND NOT a.attisdropped
-        ORDER BY c.relname, a.attnum""", (schema,)).fetchall()
+        ORDER BY c.relname, a.attnum""", (schema, names, names)).fetchall()
     return [{"name": "%s.%s" % (r[0], r[1]), "table": r[0], "column": r[1], "type": r[2],
              "value": r[3], "sequences": r[4]} for r in rows]
 
@@ -372,6 +455,7 @@ def compare_defaults(src, dst, src_schema, dst_schema):
         WHERE n.nspname = %s AND c.relkind IN ('r','p') AND a.attnum > 0 AND NOT a.attisdropped""",
         (dst_schema,))}
     can_create = dst.execute("SELECT has_schema_privilege(%s, 'CREATE')", (dst_schema,)).fetchone()[0]
+    absent = structure.missing_sequences(dst, items)
     for item in items:
         item.update(status="blocked", reason="", notes=[], target_value=None, create=[])
         table = tables.get(item["table"])
@@ -386,8 +470,7 @@ def compare_defaults(src, dst, src_schema, dst_schema):
         item["target_value"] = current.get((item["table"], item["column"]))
         if column[0] != item["type"]:
             item["notes"].append("Tip farkı: %s → %s" % (item["type"], column[0]))
-        missing = [s for s in item["sequences"]
-                   if dst.execute("SELECT to_regclass(%s) IS NULL", (s["ref"],)).fetchone()[0]]
+        missing = [s for s in item["sequences"] if s["ref"] in absent]
         names = ", ".join(s["ref"] for s in missing)
         if column[1]:
             item["reason"] = "Hedefte kolon identity veya hesaplanan; default verilemez"
@@ -407,14 +490,14 @@ def compare_defaults(src, dst, src_schema, dst_schema):
     return items
 
 
-def compare_kind(kind, src, dst, src_schema, dst_schema):
+def compare_kind(kind, src, dst, src_schema, dst_schema, endpoint=None):
     """Ekran icin karsilastirma; calistirilacak ifadeler istemciye gonderilmez."""
     if kind == "default":
         items = compare_defaults(src, dst, src_schema, dst_schema)
     elif kind in _OBJECT_KINDS:
         items = structure.compare_objects(src, dst, src_schema, dst_schema, kind)
     else:
-        items = compare(src, dst, src_schema, dst_schema)
+        items = compare(src, dst, src_schema, dst_schema, endpoint=endpoint)
     return [{k: v for k, v in i.items() if k not in ("ddl", "sql")} for i in items]
 
 
@@ -491,6 +574,7 @@ class TransferJob(object):
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._conns = set()
+        self._idle = []             # tablolar arasi yeniden kullanilan (kaynak, hedef) ciftleri
         self._bytes = 0
         self._total = 1
         self._broken_keys = 0
@@ -571,7 +655,12 @@ class TransferJob(object):
             dst = self._open(s.target, autocommit=True)
             if s.source_schema == s.target_schema and _same_database(src, dst):
                 raise TransferError("Kaynak ve hedef aynı şema olamaz")
-            found = {i["name"]: i for i in compare(src, dst, s.source_schema, s.target_schema)}
+            self.emit(INFO, "%d tablo denetleniyor: yapı, anahtar ve yetkiler" % len(s.tables))
+            started = time.time()
+            found = {i["name"]: i for i in compare(
+                src, dst, s.source_schema, s.target_schema, s.tables)}
+            self._check()
+            self.emit(OK, "Ön kontrol bitti (%.1f sn)" % (time.time() - started))
             items = self._select(found)
             self._total = max(1, sum(i["bytes"] for i in items))
             levels = dependency_levels(items)
@@ -598,9 +687,10 @@ class TransferJob(object):
             self.emit(STAGE, "Otomatik numara (sequence) düzeltmesi")
             self._sync_sequences(dst, [i for i in items if self.result[i["name"]]["state"] == "done"])
         finally:
-            for conn in (src, dst):
+            for conn in (src, dst, *(c for pair in self._idle for c in pair)):
                 if conn is not None:
                     self._close(conn)
+            self._idle = []
         self._report()
 
     def _select(self, found):
@@ -676,10 +766,13 @@ class TransferJob(object):
         self._record(name, "running")
         src = dst = None
         try:
-            src = self._open(self.spec.source)
-            src.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            src.execute(sql.SQL("SET TRANSACTION SNAPSHOT {}").format(sql.Literal(snapshot)))
-            dst = self._open(self.spec.target)
+            with self._lock:
+                src, dst = self._idle.pop() if self._idle else (None, None)
+            if src is None:
+                src = self._open(self.spec.source)
+                dst = self._open(self.spec.target)
+            src.execute(sql.SQL("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; "
+                                "SET TRANSACTION SNAPSHOT {}").format(sql.Literal(snapshot)))
             ddl = item.get("ddl")
             if ddl:                 # olusturma, veri ve index'ler tek islem: yarim tablo kalmaz
                 structure.set_target_path(dst, self.spec.source_schema, self.spec.target_schema)
@@ -695,6 +788,10 @@ class TransferJob(object):
                     sql.Identifier(self.spec.target_schema, name).as_string(dst),)).fetchone()[0]
             self._check()
             dst.commit()
+            src.rollback()              # okuma kilitleri tablolar boyunca birikmesin
+            if ddl:
+                dst.execute("RESET search_path")
+                dst.commit()
         except Exception as exc:
             if self._cancel.is_set():
                 self._record(name, "failed", error="İptal edildi, bu tablo geri alındı")
@@ -704,7 +801,10 @@ class TransferJob(object):
             self._record(name, "done", read=read, inserted=inserted, skipped=read - inserted,
                          created=1 if item.get("ddl") else 0,
                          seconds=time.time() - started)
-        finally:
+            with self._lock:
+                self._idle.append((src, dst))
+            src = dst = None
+        finally:                        # hata alan baglanti yeniden kullanilmaz
             for conn in (src, dst):
                 if conn is not None:
                     self._close(conn)
@@ -720,8 +820,8 @@ class TransferJob(object):
 
         # Bos tabloya dogrudan COPY en hizlisidir; doluysa gecici tablo uzerinden eklenir.
         merge = dst.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(target)).fetchone()[0]
-        if merge and item["status"] != "merge":
-            raise TransferError("Hedef tablo bu sırada doldu, yeniden karşılaştırın")
+        if merge and not item.get("has_key"):
+            raise TransferError(NO_KEY)
         into = sql.Identifier("pg_temp", "dbferry_stage") if merge else target
         if merge:
             dst.execute(sql.SQL("CREATE TEMP TABLE dbferry_stage ON COMMIT DROP AS "
@@ -771,40 +871,60 @@ class TransferJob(object):
     def _sync_sequences(self, dst, items, skip=()):
         """Otomatik numaralari ileri alir; aksi halde yeni kayitlar cakisir. Geri almaz."""
         moved = 0
-        for item in items:
-            table = item.get("table", item["name"])
-            for col, schema, seq in dst.execute("""
-                SELECT a.attname, n.nspname, s.relname
-                FROM (SELECT d.refobjid AS rel, d.refobjsubid AS num, d.objid AS seq
-                        FROM pg_depend d
-                       WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
-                         AND d.refobjsubid > 0 AND d.deptype IN ('a','i')
-                      UNION
-                      SELECT ad.adrelid, ad.adnum, d.refobjid
-                        FROM pg_depend d JOIN pg_attrdef ad ON ad.oid = d.objid
-                       WHERE d.classid = 'pg_attrdef'::regclass AND d.refclassid = 'pg_class'::regclass) x
-                JOIN pg_class s ON s.oid = x.seq AND s.relkind = 'S'
-                JOIN pg_sequence q ON q.seqrelid = s.oid AND q.seqincrement > 0
-                JOIN pg_namespace n ON n.oid = s.relnamespace
-                JOIN pg_attribute a ON a.attrelid = x.rel AND a.attnum = x.num
-                JOIN pg_type t ON t.oid = a.atttypid AND t.typname IN ('int2','int4','int8','numeric')
-                WHERE x.rel = %s""", (item["target_oid"],)).fetchall():
-                if (schema, seq) in skip:
-                    continue
-                ident = sql.Identifier(schema, seq)
-                try:
-                    top = dst.execute(sql.SQL("SELECT max({})::bigint FROM {}").format(
-                        sql.Identifier(col),
-                        sql.Identifier(self.spec.target_schema, table))).fetchone()[0]
-                    last, called = dst.execute(
-                        sql.SQL("SELECT last_value, is_called FROM {}").format(ident)).fetchone()
-                    if top is not None and (top > last or (top == last and not called)):
-                        dst.execute("SELECT setval(%s::regclass, %s)", (ident.as_string(dst), top))
-                        moved += 1
-                        self.emit(INFO, "%s.%s otomatik numarası %s → %s" % (table, col, last, top))
-                except psycopg.Error as exc:
-                    self.emit(WARN, "%s.%s otomatik numarası ilerletilemedi: %s" % (
-                        table, col, pg_message(exc)))
+        names = {i["target_oid"]: i.get("table", i["name"]) for i in items}
+        found = [r for r in dst.execute("""
+            SELECT x.rel, a.attname, n.nspname, s.relname
+            FROM (SELECT d.refobjid AS rel, d.refobjsubid AS num, d.objid AS seq
+                    FROM pg_depend d
+                   WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
+                     AND d.refobjsubid > 0 AND d.deptype IN ('a','i')
+                  UNION
+                  SELECT ad.adrelid, ad.adnum, d.refobjid
+                    FROM pg_depend d JOIN pg_attrdef ad ON ad.oid = d.objid
+                   WHERE d.classid = 'pg_attrdef'::regclass AND d.refclassid = 'pg_class'::regclass) x
+            JOIN pg_class s ON s.oid = x.seq AND s.relkind = 'S'
+            JOIN pg_sequence q ON q.seqrelid = s.oid AND q.seqincrement > 0
+            JOIN pg_namespace n ON n.oid = s.relnamespace
+            JOIN pg_attribute a ON a.attrelid = x.rel AND a.attnum = x.num
+            JOIN pg_type t ON t.oid = a.atttypid AND t.typname IN ('int2','int4','int8','numeric')
+            WHERE x.rel = ANY(%s::oid[]) ORDER BY x.rel, a.attnum""", (list(names),)).fetchall()
+            if (r[2], r[3]) not in skip] if names else []
+
+        def read(part):
+            return dst.execute(sql.SQL(" UNION ALL ").join(
+                sql.SQL("SELECT {}, (SELECT max({})::bigint FROM {}), last_value, is_called FROM {}").format(
+                    sql.Literal(n), sql.Identifier(col),
+                    sql.Identifier(self.spec.target_schema, names[rel]), sql.Identifier(schema, seq))
+                for n, (rel, col, schema, seq) in part)).fetchall()
+
+        rows, todo = [], list(enumerate(found))
+        for k in range(0, len(todo), 50):
+            self._check()
+            part = todo[k:k + 50]
+            try:
+                rows += read(part)
+            except psycopg.Error:           # biri okunamiyorsa digerleri yine duzeltilir
+                for one in part:
+                    self._check()
+                    try:
+                        rows += read([one])
+                    except psycopg.Error as exc:
+                        self.emit(WARN, "%s.%s otomatik numarası ilerletilemedi: %s" % (
+                            names[one[1][0]], one[1][1], pg_message(exc)))
+        done = {}                           # ortak sequence'te en son yazilan deger
+        for n, top, last, called in rows:
+            rel, col, schema, seq = found[n]
+            last, called = done.get((schema, seq), (last, called))
+            if top is None or not (top > last or (top == last and not called)):
+                continue
+            try:
+                dst.execute("SELECT setval(%s::regclass, %s)", (sql.Identifier(schema, seq).as_string(dst), top))
+                done[(schema, seq)] = (top, True)
+                moved += 1
+                self.emit(INFO, "%s.%s otomatik numarası %s → %s" % (names[rel], col, last, top))
+            except psycopg.Error as exc:
+                self.emit(WARN, "%s.%s otomatik numarası ilerletilemedi: %s" % (
+                    names[rel], col, pg_message(exc)))
         if moved:
             self.emit(OK, "%d otomatik numara aktarılan en büyük değere ilerletildi" % moved)
         else:
