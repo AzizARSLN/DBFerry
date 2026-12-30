@@ -2,7 +2,7 @@
 
 # DBFerry
 
-**Move PostgreSQL databases, tables and column defaults between servers, and watch every step live.**
+**Back up, restore and move PostgreSQL databases, or just the tables, views and functions you pick, and watch every step live.**
 
 Self-hosted. Runs from your own machine. Web console, CLI and MCP server for AI agents.
 
@@ -13,7 +13,7 @@ Self-hosted. Runs from your own machine. Web console, CLI and MCP server for AI 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/AzizARSLN/DBFerry?style=social)](https://github.com/AzizARSLN/DBFerry/stargazers)
 
-[Quick start](#quick-start) · [Table transfer](#table-data-transfer) · [AI agents](#ai-agents-mcp) · [Security](#security-notes) · [Türkçe](#türkçe)
+[Quick start](#quick-start) · [Features](#features) · [Backup and restore](#backup-and-restore) · [Table transfer](#table-and-object-transfer) · [AI agents](#ai-agents-mcp) · [Security](#security-notes) · [Türkçe](#türkçe)
 
 <img src="docs/table-transfer.jpg" alt="Table transfer screen: source and target connections, table list with per-table status, and a live log" width="900">
 
@@ -25,9 +25,15 @@ Moving a PostgreSQL database usually means a chain of `pg_dump`, `scp` and `pg_r
 commands, and finding out afterwards what went wrong. DBFerry handles the risky parts:
 
 - **See the plan first.** Backup and restore jobs list their steps before anything runs.
+- **Whole databases or single tables.** Back up to a file, restore from one, or copy a live
+  database to another server.
 - **Copy only what you need.** Pick a schema, tick the tables, and stream the rows straight
   from source to target with parallel `COPY`. No dump file in between.
-- **Keep what is already there.** Table transfer never updates or deletes existing target rows.
+- **No table on the other side? No problem.** Missing tables are created with their columns,
+  keys, indexes and foreign keys, then filled.
+- **Views, functions and sequences too.** Pick them from the same list.
+- **Keep what is already there.** Table transfer never updates or deletes existing target rows,
+  and existing views and functions are never overwritten.
 - **Bring the defaults too.** Compare column defaults side by side, apply the missing ones, and
   create the sequences they need.
 - **Know what happened.** Row counts, speed, warnings and errors appear live, per table.
@@ -53,7 +59,22 @@ If DBFerry saves you a migration headache, a star helps other people find it.
 
 ---
 
-## Job types
+## Features
+
+| | Web console | CLI | MCP |
+| --- | :---: | :---: | :---: |
+| Back up a remote or local database to `.dump` + `.sha256` | ✓ | ✓ | ✓ |
+| Restore a dump to a remote server or this machine | ✓ | ✓ | ✓ |
+| Copy a live database from server to server | ✓ | ✓ | |
+| Read-only environment check | ✓ | ✓ | ✓ |
+| Transfer table rows, creating missing tables | ✓ | | |
+| Transfer views, materialized views, sequences and functions | ✓ | | |
+| Compare and apply column defaults | ✓ | | |
+| Live progress, log and history | ✓ | ✓ | ✓ |
+
+## Backup and restore
+
+<img src="docs/backup.jpg" alt="Local backup: connection form, finished step list and live log" width="900">
 
 | Key | Direction | What it does |
 | --- | --- | --- |
@@ -65,8 +86,6 @@ If DBFerry saves you a migration headache, a star helps other people find it.
 
 Backup jobs are read-only. Restore jobs can drop and recreate the target database,
 depending on the chosen restore mode.
-
-## Features
 
 - **Plan before action.** Every job produces a numbered step list first. Nothing is
   touched until you approve it. The same list is the progress bar during the run.
@@ -152,18 +171,46 @@ run it. Everything is logged in the right-hand panel while it runs.
 python dbf.py web --port 9000 --no-browser
 ```
 
-### Table data transfer
+### Table and object transfer
 
-`http://127.0.0.1:8787/transfer` copies table **data** between two PostgreSQL databases over
-direct connections. Connect to the source and target, pick a schema on each side, select the
-tables and start. Progress, warnings and errors stream to the live log.
+`http://127.0.0.1:8787/transfer` copies tables and other objects between two PostgreSQL
+databases over direct connections. Connect to the source and target, pick a schema on each side
+and an object type, select what you need and start. Progress, warnings and errors stream to the
+live log.
+
+| Type | What happens in the target |
+| --- | --- |
+| Table | Missing tables are created, then rows are copied |
+| Default values | Column defaults are added or replaced ([details](#column-defaults)) |
+| View, materialized view | Created if missing, in dependency order |
+| Sequence | Created if missing; moved forward if behind the source, never back |
+| Function, procedure | Created if missing |
+
+#### Tables
 
 - Existing target rows are never updated or deleted; rows whose key already exists are skipped.
 - Each table is one transaction, and all tables are read from the same source snapshot.
-- Tables must already exist in the target schema. Incompatible ones are listed with the reason.
+- A table missing in the target is created with its columns, defaults, identity, checks, primary
+  and unique keys, indexes, foreign keys, and the enum types and sequences it needs. If anything
+  fails, or you cancel, that table is rolled back completely.
+- Foreign keys of new tables are added after all rows are loaded. One that cannot be added is
+  reported and the table keeps its data.
+- Tables that cannot be copied are listed with the reason.
 - Sequences are moved forward to the highest copied value.
 - Row counts and sizes for both sides are shown in separate source and target tabs.
 - Passwords stay in memory; only host, database and user are remembered in `data/transfer.json`.
+
+#### Views, sequences and functions
+
+<img src="docs/functions.jpg" alt="Functions copied to the target with a live log" width="900">
+
+- An object that already exists with a different definition is reported, never overwritten.
+- Names in the source schema are rewritten to the target schema. A function body or view that
+  spells out the source schema name is flagged so you can check it.
+- When something needs an object the target does not have yet, the log says what to copy first.
+- Not copied: grants and ownership, triggers, row-level security policies, comments, partitioned
+  tables that do not exist in the target, domains, composite types, aggregates and
+  extension-owned objects.
 
 #### Column defaults
 
@@ -337,6 +384,7 @@ DBFerry/
     ├── localx.py          # local machine layer (drives Git Bash, mirrors the SSH API)
     ├── pg.py              # PostgreSQL operations: dump, restore, verify, docker exec
     ├── datacopy.py        # table data transfer and column defaults over direct connections
+    ├── structure.py       # creates missing tables, views, sequences and functions
     ├── jobs.py            # orchestration: plan, run, step tracking, reporting
     ├── mcp/
     │   └── server.py      # MCP server: 7 tools over stdio / SSE / streamable HTTP
@@ -366,8 +414,8 @@ The web console is a thin client over a small JSON API. It is useful for scripti
 | POST | `/api/transfer/connect` | open a source or target connection and list its schemas |
 | POST | `/api/transfer/disconnect` | forget a connection and its password |
 | POST | `/api/transfer/objects` | list tables, defaults, views, sequences or functions |
-| POST | `/api/transfer/compare` | match source tables or defaults with the target |
-| POST | `/api/transfer/run` | start a table transfer or apply defaults |
+| POST | `/api/transfer/compare` | match source objects with the target |
+| POST | `/api/transfer/run` | start a transfer of the selected objects |
 
 ## Security notes
 
@@ -446,14 +494,18 @@ python dbf.py history                  # iş geçmişi
 python dbf.py mcp                      # MCP sunucusu (stdio) — Claude, Cursor, Codex
 ```
 
-### Tablo aktarımı
+### Tablo ve nesne aktarımı
 
-`http://127.0.0.1:8787/transfer` ekranı iki PostgreSQL veritabanı arasında yalnızca **veri** taşır:
-kaynağa ve hedefe bağlanın, şemaları seçin, tabloları işaretleyin ve başlatın.
+`http://127.0.0.1:8787/transfer` ekranı iki PostgreSQL veritabanı arasında seçtiğiniz
+nesneleri taşır: kaynağa ve hedefe bağlanın, şemaları ve türü seçin, listeden işaretleyip başlatın.
 
 - Hedefteki satırlar silinmez ve değiştirilmez; anahtarı zaten var olan satırlar atlanır.
 - Her tablo tek işlemdir: ya tamamı aktarılır ya hiçbiri. İlerleme canlı logda görünür.
-- Tablolar hedefte önceden var olmalıdır; uyumsuz olanlar nedeniyle birlikte listelenir.
+- Hedefte olmayan tablo; kolonları, anahtarları, index'leri, default değerleri ve yabancı
+  anahtarlarıyla oluşturulur, sonra verisi aktarılır.
+- View, materialized view, sequence ve fonksiyonlar da aktarılır. Hedefte farklı tanımla var olan
+  view ve fonksiyonun üzerine yazılmaz; sequence yalnızca ileri alınır.
+- Yetkiler (GRANT), tetikleyiciler ve satır güvenliği (RLS) kuralları taşınmaz.
 - **Default Değerler** türü, kolonların default değerlerini karşılaştırıp hedefe uygular ve eksik
   sequence'leri oluşturur.
 - Şifreler yalnızca bellekte tutulur, diske yazılmaz.

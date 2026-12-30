@@ -5,6 +5,7 @@ Server-Sent Events uzerinden canli olarak tuketir.
 """
 
 import queue
+import re
 import threading
 import time
 
@@ -39,6 +40,14 @@ CSS_CLASS = {
 }
 
 
+# Kabuk tirnaklamasi dahil PGPASSWORD degeri; log, CLI, MCP ve tarayiciya acik gitmez.
+_SECRET = re.compile(r"PGPASSWORD=(?:'[^']*'|\\.|[^\s'\\])+")
+
+
+def hide_secrets(message):
+    return _SECRET.sub("PGPASSWORD=***", message) if "PGPASSWORD=" in message else message
+
+
 class EventBus(object):
     """Olaylari hem bellekte tutar hem de canli abonelere dagitir."""
 
@@ -50,6 +59,7 @@ class EventBus(object):
         self._seq = 0
 
     def publish(self, level, message, stage=None, **extra):
+        message = hide_secrets(str(message))
         with self._lock:
             self._seq += 1
             ev = {

@@ -3,7 +3,8 @@
 Tablolar COPY ile dogrudan kaynaktan hedefe akitilir; diske dokum yazilmaz.
 Kurallar:
   * Kaynak salt okunurdur; tum tablolar ayni anlik goruntuden (snapshot) okunur.
-  * Hedefte tablo yapisi degismez, var olan satir silinmez/guncellenmez.
+  * Hedefte var olan tablonun yapisi degismez, var olan satir silinmez/guncellenmez.
+  * Hedefte olmayan tablo kaynaktaki yapisiyla olusturulur (bkz. structure.py).
   * Her tablo tek transaction'dir: ya tamami yazilir ya hicbiri.
   * Sifreler yalnizca bellekte tutulur, diske ve loglara yazilmaz.
 """
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import psycopg
 from psycopg import sql
 
+from . import structure
 from .events import (ERROR, EventBus, INFO, Interrupted, OK, PLAN, PROGRESS,
                      RESULT, STAGE, WARN)
 from .sshx import human_bytes
@@ -24,17 +26,18 @@ from .sshx import human_bytes
 LAST_FILE = "transfer.json"
 JOB_TYPE = "table_transfer"
 DEFAULTS_TYPE = "apply_defaults"
+OBJECTS_TYPE = "copy_objects"
 MAX_WORKERS = 8
 
 KINDS = [
     {"key": "table", "label": "Tablo", "transfer": True},
     {"key": "default", "label": "Default Değerler", "transfer": True},
-    {"key": "view", "label": "Görünüm (View)", "transfer": False},
-    {"key": "matview", "label": "Materialized View", "transfer": False},
-    {"key": "sequence", "label": "Sequence", "transfer": False},
-    {"key": "function", "label": "Fonksiyon", "transfer": False},
+    {"key": "view", "label": "Görünüm (View)", "transfer": True},
+    {"key": "matview", "label": "Materialized View", "transfer": True},
+    {"key": "sequence", "label": "Sequence", "transfer": True},
+    {"key": "function", "label": "Fonksiyon", "transfer": True},
 ]
-_RELKINDS = {"table": ["r", "p"], "view": ["v"], "matview": ["m"], "sequence": ["S"]}
+_OBJECT_KINDS = ("view", "matview", "sequence", "function")
 
 
 class TransferError(RuntimeError):
@@ -48,6 +51,13 @@ def pg_message(exc):
     if diag and diag.message_detail:
         text += " (%s)" % diag.message_detail
     return " ".join(text.split())
+
+
+def create_message(exc):
+    """Olusturma hatasi eksik bir nesneden kaynaklaniyorsa ne yapilacagini da soyler."""
+    hint = {"42883": "önce Fonksiyon türünden aktarın", "42P01": "önce bağlı olduğu tabloyu veya view'i aktarın",
+            "42704": "önce bağlı olduğu tabloyu veya tipi aktarın"}.get(getattr(exc, "sqlstate", None))
+    return pg_message(exc) + (" — hedefte eksik; %s" % hint if hint else "")
 
 
 # --------------------------------------------------------------- baglantilar
@@ -152,13 +162,9 @@ def list_schemas(conn):
 def list_objects(conn, schema, kind):
     if kind == "default":
         return list_defaults(conn, schema)
-    if kind == "function":
-        rows = conn.execute("""
-            SELECT p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
-            FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = %s ORDER BY 1""", (schema,)).fetchall()
-        return [{"name": r[0]} for r in rows]
-    if kind not in _RELKINDS:
+    if kind in _OBJECT_KINDS:
+        return structure.list_named(conn, schema, kind)
+    if kind != "table":
         raise TransferError("Bilinmeyen tur: %s" % kind)
     rows = conn.execute("""
         SELECT c.oid, c.relname, c.relkind::text,
@@ -171,16 +177,14 @@ def list_objects(conn, schema, kind):
                     THEN (SELECT coalesce(sum(pg_total_relation_size(t.relid)), 0)
                           FROM pg_partition_tree(c.oid) t)
                     ELSE pg_total_relation_size(c.oid) END::bigint,
-               c.relkind <> 'S' AND has_schema_privilege(n.oid, 'USAGE')
-                 AND has_table_privilege(c.oid, 'SELECT'),
-               c.relkind <> 'S' AND has_schema_privilege(n.oid, 'USAGE')
-                 AND has_table_privilege(c.oid, 'INSERT'),
+               has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'),
+               has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'INSERT'),
                CASE WHEN c.relkind = 'p'
                     THEN (SELECT coalesce(sum(pg_relation_size(t.relid)), 0) FROM pg_partition_tree(c.oid) t)
                     ELSE pg_relation_size(c.oid) END::bigint
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = %s AND c.relkind::text = ANY(%s) AND NOT c.relispartition
-        ORDER BY c.relname""", (schema, _RELKINDS[kind])).fetchall()
+        WHERE n.nspname = %s AND c.relkind IN ('r','p') AND NOT c.relispartition
+        ORDER BY c.relname""", (schema,)).fetchall()
     return [{"oid": r[0], "name": r[1], "relkind": r[2],
              # Istatistik 0 diyor ama dosya dolu: sayi bilinmiyor (-1), "bos" gosterme
              "rows": -1 if not r[3] and r[7] else r[3], "bytes": r[4],
@@ -248,6 +252,9 @@ def compare(src, dst, src_schema, dst_schema):
     src_cols, dst_cols = _columns(src, src_schema), _columns(dst, dst_schema)
     keys, fks = _keys(dst, dst_schema), _foreign_keys(dst, dst_schema)
     triggers = _trigger_tables(dst, dst_schema)
+    missing = [s["name"] for s in src_tables if s["name"] not in dst_tables and s["can_select"]]
+    plans = structure.plan_tables(src, dst, src_schema, dst_schema, missing,
+                                  list_defaults(src, src_schema) if missing else [])
 
     result = []
     for s in src_tables:
@@ -259,11 +266,17 @@ def compare(src, dst, src_schema, dst_schema):
             item["status"], item["reason"] = "blocked", reason
 
         t = dst_tables.get(s["name"])
-        if t is None:
-            block("Hedefte bu tablo yok")
-            continue
         if not s["can_select"]:
             block("Kaynakta okuma (SELECT) yetkisi yok")
+            continue
+        if t is None:
+            plan = plans[s["name"]]
+            item["notes"] = plan["notes"]
+            if plan["error"]:
+                block(plan["error"])
+            else:
+                item.update(status="create", columns=plan["columns"], binary=plan["binary"],
+                            ddl=plan["ddl"], parents={}, target_oid="yeni:" + s["name"])
             continue
         if not (t["can_insert"] and t["can_select"]):
             block("Hedefte SELECT/INSERT yetkisi yok")
@@ -394,6 +407,17 @@ def compare_defaults(src, dst, src_schema, dst_schema):
     return items
 
 
+def compare_kind(kind, src, dst, src_schema, dst_schema):
+    """Ekran icin karsilastirma; calistirilacak ifadeler istemciye gonderilmez."""
+    if kind == "default":
+        items = compare_defaults(src, dst, src_schema, dst_schema)
+    elif kind in _OBJECT_KINDS:
+        items = structure.compare_objects(src, dst, src_schema, dst_schema, kind)
+    else:
+        items = compare(src, dst, src_schema, dst_schema)
+    return [{k: v for k, v in i.items() if k not in ("ddl", "sql")} for i in items]
+
+
 def dependency_levels(items):
     """Yabanci anahtara gore siralar: ust tablolar once. Dongudekiler son gruptadir."""
     left = {i["target_oid"]: i for i in items}
@@ -416,7 +440,10 @@ def dependency_levels(items):
 class TransferSpec(object):
 
     def __init__(self, data, sessions):
-        self.type = DEFAULTS_TYPE if data.get("kind") == "default" else JOB_TYPE
+        self.kind = str(data.get("kind") or "table")
+        if self.kind not in [k["key"] for k in KINDS]:
+            raise TransferError("Bilinmeyen tur: %s" % self.kind)
+        self.type = {"table": JOB_TYPE, "default": DEFAULTS_TYPE}.get(self.kind, OBJECTS_TYPE)
         self.source = sessions.get(data.get("source_id"))
         self.target = sessions.get(data.get("target_id"))
         self.source_schema = str(data.get("source_schema") or "")
@@ -436,7 +463,7 @@ class TransferSpec(object):
             raise TransferError("Listeden en az bir kayit secin")
 
     def safe(self):
-        return {"type": self.type, "source": self.source.safe(), "target": self.target.safe(),
+        return {"type": self.type, "kind": self.kind, "source": self.source.safe(), "target": self.target.safe(),
                 "source_schema": self.source_schema, "target_schema": self.target_schema,
                 "tables": self.tables, "workers": self.workers}
 
@@ -466,6 +493,7 @@ class TransferJob(object):
         self._conns = set()
         self._bytes = 0
         self._total = 1
+        self._broken_keys = 0
 
     def emit(self, level, message, **extra):
         return self.bus.publish(level, message, **extra)
@@ -549,6 +577,10 @@ class TransferJob(object):
             levels = dependency_levels(items)
             self.emit(PLAN, "%d tablo, yaklaşık %s, %d paralel aktarım" % (
                 len(items), human_bytes(sum(i["bytes"] for i in items)), s.workers))
+            new = [i for i in items if i["status"] == "create"]
+            if new:
+                self.emit(STAGE, "Yeni tablolar için hazırlık")
+                self._prepare(dst, new)
             self.emit(STAGE, "Veri aktarımı")
             for level, cyclic in levels:
                 if cyclic and len(level) > 1:
@@ -559,6 +591,10 @@ class TransferJob(object):
                     for f in as_completed(futures):
                         f.result()
                 self._check()
+            new = [i for i in new if self.result[i["name"]]["state"] == "done"]
+            if any(i["ddl"]["foreign"] for i in new):
+                self.emit(STAGE, "Yabancı anahtarlar")
+                self._foreign_keys(dst, new)
             self.emit(STAGE, "Otomatik numara (sequence) düzeltmesi")
             self._sync_sequences(dst, [i for i in items if self.result[i["name"]]["state"] == "done"])
         finally:
@@ -586,6 +622,40 @@ class TransferJob(object):
                                 "bu tablo aktarılamaz." % (i["name"], ", ".join(outside)))
         return items
 
+    def _prepare(self, dst, items):
+        """Birden cok tablonun paylasabilecegi tip ve sequence'leri onceden olusturur."""
+        s = self.spec
+        structure.set_target_path(dst, s.source_schema, s.target_schema)
+        todo = {}
+        for i in items:
+            for name, labels in i["ddl"]["types"]:
+                todo["tip " + name] = structure.create_enum_sql(s.target_schema, name, labels)
+            for seq in i["ddl"]["shared"]:
+                todo["sequence " + seq["name"]] = structure.create_sequence_sql(s.target_schema, seq)
+        self.emit(INFO, "%d tablo oluşturulacak: %s" % (len(items), ", ".join(i["name"] for i in items)))
+        for label, statement in todo.items():
+            try:
+                dst.execute(statement)
+                self.emit(OK, "%s oluşturuldu" % label)
+            except psycopg.Error as exc:
+                self.emit(WARN, "%s oluşturulamadı: %s" % (label, pg_message(exc)))
+
+    def _foreign_keys(self, dst, items):
+        """Veriler yuklendikten sonra eklenir; boylece tablo sirasi onemsizdir."""
+        added = 0
+        for i in items:
+            for name, parent, statement in i["ddl"]["foreign"]:
+                self._check()
+                try:
+                    dst.execute(statement)
+                    added += 1
+                except psycopg.Error as exc:
+                    self._broken_keys += 1
+                    self.emit(ERROR, "%s: %s yabancı anahtarı (→ %s) eklenemedi: %s" % (
+                        i["name"], name, parent, pg_message(exc)))
+        if added:
+            self.emit(OK, "%d yabancı anahtar eklendi" % added)
+
     def _record(self, name, state, **data):
         data.update(table=name, state=state)
         with self._lock:
@@ -596,8 +666,8 @@ class TransferJob(object):
             self.emit(INFO, "%s aktarılıyor" % name, row=data)
         else:
             extra = " · %d satır hedefte zaten vardı, dokunulmadı" % data["skipped"] if data["skipped"] else ""
-            self.emit(OK, "%s: %d satır eklendi%s (%.1f sn)" % (
-                name, data["inserted"], extra, data["seconds"]), row=data)
+            self.emit(OK, "%s: %s%d satır eklendi%s (%.1f sn)" % (
+                name, "tablo oluşturuldu, " if data.get("created") else "", data["inserted"], extra, data["seconds"]), row=data)
 
     def _table(self, item, snapshot):
         if self._cancel.is_set():
@@ -610,16 +680,29 @@ class TransferJob(object):
             src.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             src.execute(sql.SQL("SET TRANSACTION SNAPSHOT {}").format(sql.Literal(snapshot)))
             dst = self._open(self.spec.target)
+            ddl = item.get("ddl")
+            if ddl:                 # olusturma, veri ve index'ler tek islem: yarim tablo kalmaz
+                structure.set_target_path(dst, self.spec.source_schema, self.spec.target_schema)
+                structure.create_table(dst, self.spec.target_schema, name, ddl)
             read, inserted = self._copy(src, dst, item)
+            if ddl:
+                if ddl["after"]:
+                    self.emit(INFO, "%s: anahtar ve index'ler oluşturuluyor" % name)
+                for statement in ddl["after"]:
+                    self._check()
+                    dst.execute(statement)
+                item["target_oid"] = dst.execute("SELECT %s::regclass::oid", (
+                    sql.Identifier(self.spec.target_schema, name).as_string(dst),)).fetchone()[0]
             self._check()
             dst.commit()
         except Exception as exc:
             if self._cancel.is_set():
                 self._record(name, "failed", error="İptal edildi, bu tablo geri alındı")
             else:
-                self._record(name, "failed", error=pg_message(exc))
+                self._record(name, "failed", error=(create_message if item.get("ddl") else pg_message)(exc))
         else:
             self._record(name, "done", read=read, inserted=inserted, skipped=read - inserted,
+                         created=1 if item.get("ddl") else 0,
                          seconds=time.time() - started)
         finally:
             for conn in (src, dst):
@@ -731,10 +814,13 @@ class TransferJob(object):
         rows = list(self.result.values())
         done = [r for r in rows if r["state"] == "done"]
         failed = len(rows) - len(done)
-        self.summary_text = "%d/%d tablo tamam · %d satır eklendi · %d satır zaten vardı%s" % (
+        created = sum(r["created"] for r in done)
+        self.summary_text = "%d/%d tablo tamam · %d satır eklendi · %d satır zaten vardı%s%s%s" % (
             len(done), len(rows), sum(r["inserted"] for r in done), sum(r["skipped"] for r in done),
+            " · %d tablo oluşturuldu" % created if created else "",
+            " · %d yabancı anahtar eklenemedi" % self._broken_keys if self._broken_keys else "",
             " · %d tablo aktarılamadı" % failed if failed else "")
-        self.status = "hata" if failed else "tamam"
+        self.status = "hata" if failed or self._broken_keys else "tamam"
 
 
 class DefaultsJob(TransferJob):
@@ -826,11 +912,7 @@ class DefaultsJob(TransferJob):
         ident = sql.Identifier(self.spec.target_schema, seq["name"])
         if dst.execute("SELECT to_regclass(%s) IS NOT NULL", (ident.as_string(dst),)).fetchone()[0]:
             return False
-        dst.execute(sql.SQL("CREATE SEQUENCE {} AS {} INCREMENT BY {} MINVALUE {} MAXVALUE {} "
-                            "START WITH {} CACHE {} {}").format(
-            ident, sql.SQL(seq["type"]), sql.Literal(seq["increment"]), sql.Literal(seq["min"]),
-            sql.Literal(seq["max"]), sql.Literal(seq["start"]), sql.Literal(seq["cache"]),
-            sql.SQL("CYCLE" if seq["cycle"] else "NO CYCLE")))
+        dst.execute(structure.create_sequence_sql(self.spec.target_schema, seq))
         # nextval, satiri ekleyen kullanicinin yetkisiyle calisir: tabloya yazabilenler
         # yeni sequence'i kullanamazsa kayit ekleyemez hale gelirdi.
         for grantee, public in dst.execute("""
@@ -860,3 +942,84 @@ class DefaultsJob(TransferJob):
         data.update(table=name, state="failed" if data.get("error") else "done")
         self.result[name] = data
         self.emit(level, "%s: %s" % (name, text or "uygulanamadı: " + data["error"]), row=data)
+
+
+class ObjectsJob(DefaultsJob):
+    """View, materialized view, sequence ve fonksiyonlari hedefte olusturur."""
+
+    def __init__(self, spec, store):
+        super().__init__(spec, store)
+        self.title = "Nesne Aktarımı"
+
+    def _run(self):
+        s = self.spec
+        label = next(k["label"] for k in KINDS if k["key"] == s.kind)
+        self.emit(STAGE, "Bağlantı ve karşılaştırma: %s" % label)
+        self.emit(INFO, "Kaynak: %s · şema %s" % (s.source.label(), s.source_schema))
+        self.emit(INFO, "Hedef : %s · şema %s" % (s.target.label(), s.target_schema))
+        src = self._open(s.source, autocommit=True)
+        dst = None
+        try:
+            dst = self._open(s.target, autocommit=True)
+            if s.source_schema == s.target_schema and _same_database(src, dst):
+                raise TransferError("Kaynak ve hedef aynı şema olamaz")
+            found = {i["name"]: i for i in structure.compare_objects(
+                src, dst, s.source_schema, s.target_schema, s.kind)}
+            structure.set_target_path(dst, s.source_schema, s.target_schema)
+            self.emit(PLAN, "%d nesne işlenecek" % len(s.tables))
+            self.emit(STAGE, "Hedefte oluşturuluyor")
+            waiting = []
+            for name in s.tables:
+                item = found.get(name)
+                if item is None or item["status"] == "blocked":
+                    self._save(name, ERROR, "", error=item["reason"] if item else "Kaynakta bulunamadı")
+                elif item["status"] == "same":
+                    self._save(name, INFO, "hedefte zaten var", same=1)
+                else:
+                    waiting.append(item)
+            self._create_all(dst, waiting)
+        finally:
+            for conn in (src, dst):
+                if conn is not None:
+                    self._close(conn)
+        rows = list(self.result.values())
+        failed = sum(r["state"] == "failed" for r in rows)
+        self.summary_text = "%s: %d oluşturuldu%s · %d zaten vardı%s" % (
+            label, sum(r.get("added", 0) for r in rows),
+            " · %d ilerletildi" % sum(r.get("replaced", 0) for r in rows) if s.kind == "sequence" else "",
+            sum(r.get("same", 0) for r in rows), " · %d aktarılamadı" % failed if failed else "")
+        self.status = "hata" if failed else "tamam"
+
+    def _create_all(self, dst, waiting):
+        """Nesneler birbirine bagli olabilir: ilerleme oldugu surece kalanlar yeniden denenir."""
+        errors, total = {}, len(self.spec.tables)
+        while waiting:
+            left = []
+            for item in waiting:
+                self._check()
+                name = item["name"]
+                try:
+                    with dst.transaction():
+                        for statement in item["sql"]:
+                            dst.execute(statement)
+                except psycopg.Error as exc:
+                    self._check()
+                    errors[name] = create_message(exc)
+                    left.append(item)
+                    continue
+                for note in item["notes"]:
+                    self.emit(WARN, "%s: %s" % (name, note))
+                if item["status"] == "replace":
+                    self._save(name, OK, "last value %s → %s" % (item["target_value"], item["value"]), replaced=1)
+                else:
+                    self._save(name, OK, "oluşturuldu", added=1)
+                self.emit(PROGRESS, "%d/%d nesne işlendi" % (len(self.result), total),
+                          pct=min(99, int(len(self.result) * 100 / total)))
+            if len(left) == len(waiting):
+                break
+            waiting = left
+        for item in waiting:
+            self._save(item["name"], ERROR, "", error=errors[item["name"]])
+
+
+JOBS = {JOB_TYPE: TransferJob, DEFAULTS_TYPE: DefaultsJob, OBJECTS_TYPE: ObjectsJob}

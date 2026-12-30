@@ -241,18 +241,15 @@ class Handler(BaseHTTPRequestHandler):
             if action == "compare":
                 src_ep, dst_ep = sessions.get(data.get("source_id")), sessions.get(data.get("target_id"))
                 with src_ep.connect(autocommit=True) as src, dst_ep.connect(autocommit=True) as dst:
-                    compare = (datacopy.compare_defaults if data.get("kind") == "default"
-                               else datacopy.compare)
-                    items = compare(src, dst, data.get("source_schema") or "",
-                                    data.get("target_schema") or "")
+                    items = datacopy.compare_kind(data.get("kind") or "table", src, dst,
+                                                  data.get("source_schema") or "",
+                                                  data.get("target_schema") or "")
                 return self._json({"ok": True, "items": items})
             if action == "run":
                 if any(isinstance(j, datacopy.TransferJob) for j in self.reg.active()):
                     return self._err("Devam eden bir tablo aktarımı var", 409)
                 spec = datacopy.TransferSpec(data, sessions)
-                kind = (datacopy.DefaultsJob if spec.type == datacopy.DEFAULTS_TYPE
-                        else datacopy.TransferJob)
-                job = self.reg.add(kind(spec, self.store))
+                job = self.reg.add(datacopy.JOBS[spec.type](spec, self.store))
                 job.run_async()
                 return self._json({"ok": True, "job_id": job.id})
         except datacopy.psycopg.Error as exc:
