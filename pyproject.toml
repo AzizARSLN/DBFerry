@@ -7,6 +7,7 @@ name = "dbferry"
 description = "Self-hosted PostgreSQL migration, table transfer and backup tool with a web console and an MCP server for AI agents"
 readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 authors = [{ name = "Aziz ARSLAN" }]
 keywords = [
   "postgresql", "database-migration", "database-backup", "pg-dump",

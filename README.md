@@ -10,6 +10,7 @@ Self-hosted. Runs from your own machine. Web console, CLI and MCP server for AI 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-ready-4169E1?logo=postgresql&logoColor=white)](#requirements)
 [![MCP](https://img.shields.io/badge/MCP-server-6E56CF)](#ai-agents-mcp)
 [![Platform](https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey)](#requirements)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/AzizARSLN/DBFerry?style=social)](https://github.com/AzizARSLN/DBFerry/stargazers)
 
 [Quick start](#quick-start) · [Table transfer](#table-data-transfer) · [AI agents](#ai-agents-mcp) · [Security](#security-notes) · [Türkçe](#türkçe)
@@ -489,6 +490,10 @@ olarak alınmaz; bağlantı bilgileri yerel profillerden okunur.
 
 Bug reports and pull requests are welcome — please open an issue first for anything
 larger than a small fix.
+
+## License
+
+Released under the [MIT License](LICENSE).
 
 ## Author
 
